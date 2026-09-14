@@ -267,20 +267,20 @@ tests/
 
 Задачи с критериями приёмки — в [issues](https://github.com/YanaKris/setka-bot-mass/issues):
 
-| Задача | Issue |
-|---|---|
-| Инфраструктура качества (CI, авто-ревью, стандарты) | [#2](https://github.com/YanaKris/setka-bot-mass/issues/2) |
-| Реверс реального API `api-setka.ru` | [#1](https://github.com/YanaKris/setka-bot-mass/issues/1) |
-| T1. Каркас проекта | [#3](https://github.com/YanaKris/setka-bot-mass/issues/3) |
-| T2. Docker Compose | [#4](https://github.com/YanaKris/setka-bot-mass/issues/4) |
-| T3. Модели БД и миграции | [#5](https://github.com/YanaKris/setka-bot-mass/issues/5) |
-| T4. Mock-сервер «Сетки» | [#6](https://github.com/YanaKris/setka-bot-mass/issues/6) |
-| T5. Клиент «Сетки»: поиск людей | [#7](https://github.com/YanaKris/setka-bot-mass/issues/7) |
-| T6. Клиент «Сетки»: отправка сообщения с PDF | [#8](https://github.com/YanaKris/setka-bot-mass/issues/8) |
-| T7. Эндпоинт создания кампании | [#9](https://github.com/YanaKris/setka-bot-mass/issues/9) |
-| T8. Старт кампании: отбор получателей | [#10](https://github.com/YanaKris/setka-bot-mass/issues/10) |
-| T9. Публикация в RabbitMQ | [#11](https://github.com/YanaKris/setka-bot-mass/issues/11) |
-| T10. Worker-консьюмер | [#12](https://github.com/YanaKris/setka-bot-mass/issues/12) |
-| T11. Тестовая отправка конкретному пользователю | [#13](https://github.com/YanaKris/setka-bot-mass/issues/13) |
-| T12. Статистика, ретраи и DLQ | [#14](https://github.com/YanaKris/setka-bot-mass/issues/14) |
-| Финальная сквозная проверка (definition of done) | [#15](https://github.com/YanaKris/setka-bot-mass/issues/15) |
+| Issue | Задача | О чём |
+|---|---|---|
+| [#1](https://github.com/YanaKris/setka-bot-mass/issues/1) | Proxy sniffer api | реверс реального API `api-setka.ru` |
+| [#2](https://github.com/YanaKris/setka-bot-mass/issues/2) | Init project | инфраструктура качества: CI, авто-ревью, стандарты |
+| [#3](https://github.com/YanaKris/setka-bot-mass/issues/3) | T1. Project skeleton | каркас проекта: структура пакетов, конфиг, Scalar UI |
+| [#4](https://github.com/YanaKris/setka-bot-mass/issues/4) | T2. Docker Compose | окружение одной командой |
+| [#5](https://github.com/YanaKris/setka-bot-mass/issues/5) | T3. Database models and migrations | модели БД, Alembic, репозитории |
+| [#6](https://github.com/YanaKris/setka-bot-mass/issues/6) | T4. Setka mock server | мок-сервер «Сетки» для dev и e2e |
+| [#7](https://github.com/YanaKris/setka-bot-mass/issues/7) | T5. Setka client: people search | поиск людей с пагинацией |
+| [#8](https://github.com/YanaKris/setka-bot-mass/issues/8) | T6. Setka client: send message with PDF | отправка сообщения с вложением |
+| [#9](https://github.com/YanaKris/setka-bot-mass/issues/9) | T7. Campaign creation endpoint | `POST /campaigns` |
+| [#10](https://github.com/YanaKris/setka-bot-mass/issues/10) | T8. Campaign start: recipient selection | отбор, дедупликация, лимит |
+| [#11](https://github.com/YanaKris/setka-bot-mass/issues/11) | T9. RabbitMQ publishing | публикация заданий в очередь |
+| [#12](https://github.com/YanaKris/setka-bot-mass/issues/12) | T10. Worker consumer | worker: разбор очереди и отправка |
+| [#13](https://github.com/YanaKris/setka-bot-mass/issues/13) | T11. Test send to a single user | `POST /test-send` |
+| [#14](https://github.com/YanaKris/setka-bot-mass/issues/14) | T12. Stats, retries and DLQ | наблюдаемость и устойчивость |
+| [#15](https://github.com/YanaKris/setka-bot-mass/issues/15) | End-to-end acceptance check | сквозная проверка (definition of done) |

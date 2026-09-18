@@ -58,10 +58,10 @@
 | message_text | text | текст сообщения |
 | pdf_path | text | путь к сохранённому PDF на диске |
 | pdf_filename | text | оригинальное имя файла |
-| filters | jsonb | фильтры поиска (profession, status, connection_level) |
+| filters | jsonb | фильтры поиска — параметры `GET /v1/search/accounts`: `text`, `status_ids`, `position_ids` (см. §7.2) |
 | send_limit | int | максимум отправляемых сообщений |
 | bearer_token | text | токен Сетки (см. §9 «Ограничения») |
-| status | text | `created` / `running` / `finished` / `failed` |
+| status | text | `created` / `running` / `finished` / `failed` / `stopped` |
 | error | text nullable | причина ошибки (например, 401 — неверный токен) |
 | created_at, started_at, finished_at | timestamptz | |
 
@@ -95,7 +95,9 @@
 | Метод и путь | Назначение |
 |---|---|
 | `POST /campaigns` | Создать рассылку. Multipart-форма: `message_text`, `pdf` (файл), `filters` (JSON-строка), `send_limit`, `bearer_token`. Возвращает id кампании. |
-| `POST /campaigns/{id}/start` | Запустить: поиск людей → дедупликация → срез до лимита → публикация заданий в очередь. |
+| `POST /campaigns/{id}/preview` | Показать, кому уйдёт: поиск → дедупликация → срез до лимита, **без отправки и без записи в БД**. |
+| `POST /campaigns/{id}/start` | Запустить: то же, что `preview`, плюс создание получателей и публикация заданий в очередь. |
+| `POST /campaigns/{id}/stop` | Остановить идущую рассылку: кампания → `stopped`, оставшиеся получатели → `skipped`. |
 | `GET /campaigns/{id}` | Статус и статистика: счётчики получателей по статусам. |
 | `GET /campaigns` | Список кампаний. |
 | `POST /test-send` | Тестовая отправка одному пользователю. Multipart: `recipient_id`, `message_text`, `pdf`, `bearer_token`, `record_to_sent_log` (bool, default `false` — тест не «сжигает» получателя для будущих рассылок). |
@@ -106,108 +108,89 @@
 1. `POST /campaigns` — PDF сохраняется на диск (volume `uploads/`), кампания в БД со статусом `created`.
 2. `POST /campaigns/{id}/start`:
    - статус → `running`;
-   - клиент Сетки постранично вызывает поиск людей (см. §7.1, пагинация через `next_offset`);
+   - клиент Сетки постранично вызывает поиск людей (см. §7.2, пагинация курсорная);
    - из найденных исключаются user_id, уже присутствующие в `sent_log`;
    - список обрезается до `send_limit`;
    - для каждого создаётся запись `recipients (status=pending)` и публикуется задание в очередь `send_tasks` (durable, persistent, publisher confirms).
 3. Worker на каждое задание:
    - читает recipient и campaign из БД;
    - проверяет `sent_log` — если user_id уже там, помечает `skipped` и ack;
-   - отправляет сообщение с PDF (см. §7.2);
+   - отправляет сообщение с PDF (см. §7.4 — контракт не разведан, шаг «получатель → чат» может добавиться);
    - успех → `recipients.status=sent`, запись в `sent_log`, ack;
    - сетевая ошибка / 5xx → ретрай с backoff (retry-очередь с TTL), после N попыток → `failed`;
-   - 401 → кампания помечается `failed` с текстом «неверный токен», задание не ретраится.
+   - 401 → кампания помечается `failed` с текстом «неверный токен», задание не ретраится (политика под вопросом: при коротком TTL токена это штатный исход, а не авария — §7.5).
 4. Когда все получатели в терминальном статусе — кампания `finished`.
+5. Если в процессе вызван `POST /campaigns/{id}/stop` — кампания переходит в `stopped`. Очередь при этом не чистится: worker сверяет статус кампании перед каждой отправкой и помечает оставшихся `skipped`, поэтому неразобранные задания протекают вхолостую за секунды.
 
 ## 7. API Сетки (внешний сервис)
 
-> ⚠️ **Черновик.** Контракт ниже взят из документации к учебной постановке, а не снят с боевого `api-setka.ru`. Реальные эндпоинты, поля и коды ошибок выясняются в [#1 «Proxy sniffer api»](https://github.com/YanaKris/setka-bot-mass/issues/1) — после него этот раздел переписывается по фактам, а мок из [#6](https://github.com/YanaKris/setka-bot-mass/issues/6) правится под него. До тех пор раздел годится как рабочая гипотеза: он задаёт форму клиента (§8) и позволяет вести задачи, не дожидаясь реверса.
+> **Снят с боевого API частично.** Поиск людей и чтение чатов подтверждены трафиком — коллекция Insomnia в [#1 «Proxy sniffer api»](https://github.com/YanaKris/setka-bot-mass/issues/1), сессия 15–16.09.2026. **Отправка сообщения с PDF в реверс не попала**, по ней фактов нет — см. §7.4. Тел ответов в коллекции тоже нет: Insomnia сохраняет только запросы.
 
-Выжимка из [документации](https://docs.google.com/document/u/2/d/1naBu8RO0VcJNsVy-7YSCGYbD8xn-IwrNF3oQU1fkOfw/mobilebasic) — здесь всё необходимое, ходить в Google Doc не нужно.
+### 7.1. Общее
 
-Общее: заголовок `Authorization: Bearer <token>`. **Базовый URL в документации не указан** — задаётся конфигом `SETKA_API_BASE_URL`.
+| | |
+|---|---|
+| Базовый URL | `https://api.setka.ru` |
+| Версионирование | в пути — `/v1/…`, `/v2/…`; префикса `/api` нет |
+| Авторизация | `Authorization: Bearer <JWT>` |
 
-### 7.1. Поиск людей — `POST /api/v1/search/people`
+Хост `api-setka.ru`, который фигурировал в черновике этого раздела, в трафике не встречается — правильный `api.setka.ru`. Конфиг `SETKA_API_BASE_URL` остаётся: в dev туда подставляется мок ([#6](https://github.com/YanaKris/setka-bot-mass/issues/6)).
 
-`Content-Type: application/json`
+Токен — **JWT RS256**, payload: `jti`, `account_id` (UUID), `account_legacy_id` (число), `roles`, `permissions`, `exp`. Поля `iat` нет.
 
-Запрос:
-```json
-{
-  "filters": {
-    "profession": "Инженер-программист",
-    "status": "hiring",
-    "connection_level": "strong"
-  },
-  "pagination": { "limit": 20, "offset": 0 }
-}
-```
+> ⚠️ **Токен, судя по всему, короткоживущий — и это ломает §1.** Точный TTL по коллекции не вычислить, но за одну сессию реверса токен пришлось перехватывать дважды: `exp` двух токенов одного аккаунта расходятся на 17 минут (16.09 11:38:49 и 11:55:40 MSK), причём у второго `exp` наступил через 20 секунд после последней правки запроса. Порядок — минуты, не часы.
+>
+> Модель «пользователь вводит токен один раз при создании рассылки» (§1) рассчитана на долгоживущий токен. Если TTL действительно минуты, массовая рассылка упадёт с `401` посередине: worker идёт по получателям последовательно с `prefetch=1`, да ещё и с паузой `SEND_DELAY_SECONDS` между отправками. Измерить TTL и выбрать решение (refresh, повторный ввод, что-то ещё) нужно **до** задачи [#8](https://github.com/YanaKris/setka-bot-mass/issues/8) — этим занимается [#21](https://github.com/YanaKris/setka-bot-mass/issues/21).
 
-Ответ `200 OK`:
-```json
-{
-  "success": true,
-  "data": {
-    "total": 42,
-    "items": [
-      {
-        "id": "u_123456",
-        "name": "Анна Смирнова",
-        "status": "online",
-        "career": {
-          "profession": "Инженер-программист",
-          "industry": "Информационные технологии",
-          "company": "Яндекс"
-        },
-        "connection_type": "strong"
-      }
-    ],
-    "next_offset": 20
-  }
-}
-```
+### 7.2. Поиск людей — `GET /v1/search/accounts`
 
-Пагинация: повторять запрос, подставляя `next_offset` в `pagination.offset`, пока не соберём нужное количество или страницы не кончатся.
+Не `POST` с JSON-телом, как было в черновике, а `GET` с query-параметрами:
 
-### 7.2. Отправка сообщения с PDF — `POST /api/v1/messages`
+| Параметр | Наблюдалось | Что это |
+|---|---|---|
+| `text` | пустая строка | текстовый поиск |
+| `status_ids` | `2` | фильтр по статусу; справочник допустимых id **неизвестен** |
+| `position_ids` | `271ced3e-a163-49c6-b17a-15f0489049b1` | фильтр по должности, UUID; справочник **неизвестен** |
+| `cursor` | пусто / `eyJvZmZzZXQiOjQwfQ==` | курсор пагинации |
 
-`Content-Type: multipart/form-data`
+Фильтры комбинируются — в коллекции есть запрос с одним `status_ids` и запрос с `status_ids` + `position_ids`.
 
-Поля формы:
-- `recipient_id: u_123456`
-- `text: Здравствуйте, рассмотрите моё резюме на позицию.`
-- `file: resume.pdf` (бинарные данные)
+**Пагинация курсорная.** `cursor` — base64 от JSON: `eyJvZmZzZXQiOjQwfQ==` разворачивается в `{"offset":40}`. Первая страница запрашивается с пустым `cursor`, наблюдаемый шаг — 40 записей.
 
-Ответ `201 Created`:
-```json
-{
-  "success": true,
-  "data": {
-    "message_id": "msg_98765",
-    "recipient_id": "u_123456",
-    "text": "Здравствуйте, рассмотрите моё резюме на позицию.",
-    "attachments": [
-      {
-        "id": "att_001",
-        "file_name": "resume.pdf",
-        "file_size": 245760,
-        "mime_type": "application/pdf",
-        "download_url": "https://cdn.hh.ru/messages/msg_98765/resume.pdf"
-      }
-    ],
-    "status": "sent",
-    "timestamp": "2026-08-04T10:30:00+03:00"
-  }
-}
-```
+Чего **нет**: тела ответа. Поля объекта аккаунта, имя массива с результатами, наличие `total` и то, откуда брать следующий курсор (из тела ответа или считать самим) — надо снимать отдельно. Без этого [#7](https://github.com/YanaKris/setka-bot-mass/issues/7) не закрыть.
 
-### 7.3. Чего в документации нет
+### 7.3. Чаты — `GET /v2/chats/{chat_id}`
 
-Коды ошибок (401/429/5xx) и rate limits не описаны. Поэтому:
-- любой не-2xx ответ логируем целиком (статус + тело);
+`GET /v2/chats/{chat_id}?direction=PREV&cursor=&limit=30`, где `chat_id` — UUID.
+
+| Параметр | Наблюдалось |
+|---|---|
+| `direction` | `PREV` |
+| `cursor` | пусто |
+| `limit` | `30` |
+
+Рассылке этот эндпоинт напрямую не нужен, но он показывает, что переписка живёт в `/v2/chats` — и отправка, вероятно, где-то рядом. Это подсказка для добора реверса, а не контракт.
+
+### 7.4. Отправка сообщения с PDF — **не разведана**
+
+Главный для проекта вызов в реверс не попал: в коллекции только `GET`-запросы — ни отправки сообщения, ни загрузки файла. Фактов по [#8](https://github.com/YanaKris/setka-bot-mass/issues/8) нет вообще, и это блокер — без отправки рассылка не существует.
+
+Что известно косвенно: переписка лежит в `/v2/chats/{chat_id}` (§7.3), то есть отправка почти наверняка живёт под тем же префиксом и адресуется `chat_id`-ом, а не `account_id`-ом. Если так, появляется шаг, которого нет ни в схеме данных (§4), ни в потоке рассылки (§6): **получателя из поиска надо сначала превратить в чат** — найти существующий или создать. Ни один эндпоинт для этого не снят.
+
+Гипотеза из [учебной документации](https://docs.google.com/document/u/2/d/1naBu8RO0VcJNsVy-7YSCGYbD8xn-IwrNF3oQU1fkOfw/mobilebasic) — `POST /api/v1/messages`, `multipart/form-data` с полями `recipient_id`, `text`, `file`, ответ `201` с `message_id` и списком `attachments`. Держать её как ориентир можно только в части «что нам нужно передать» (адресат, текст, файл): стиль путей в ней (`/api/v1`, `recipient_id` вместо `chat_id`) боевому API уже противоречит, а домен в примере ответа был вообще от другого сервиса. Как контракт для кода она не годится.
+
+**Что нужно снять, чтобы закрыть #8:** поиск/создание чата по аккаунту, отправка сообщения в чат, загрузка вложения (отдельным запросом или тем же multipart), тела ответов и коды ошибок. Добор реверса — задача [#20](https://github.com/YanaKris/setka-bot-mass/issues/20).
+
+### 7.5. Ошибки и лимиты
+
+Ни одного не-2xx ответа в реверсе не зафиксировано: коды ошибок и rate limits по-прежнему неизвестны. Политика на время неопределённости:
+
+- любой не-2xx ответ логируем целиком (статус + тело) — это и есть способ добрать знание о контракте;
 - на сетевые ошибки и 5xx — ретраи с экспоненциальным backoff;
-- 401 трактуем как «неверный/протухший токен» и останавливаем кампанию;
-- для разработки и тестов используется собственный mock-сервер Сетки ([#6](https://github.com/YanaKris/setka-bot-mass/issues/6)).
+- `429` не наблюдался, но темп и так сбит паузой `SEND_DELAY_SECONDS` при `prefetch=1` — см. §9;
+- для разработки и тестов используется собственный mock-сервер «Сетки» ([#6](https://github.com/YanaKris/setka-bot-mass/issues/6)); после §7.2 его надо править под `GET /v1/search/accounts`, курсорную пагинацию и хост `api.setka.ru`.
+
+`401` требует отдельного решения. Старая политика «401 = неверный токен, останавливаем кампанию» исходила из того, что это авария. При коротком TTL (§7.1) протухание токена посреди рассылки — не авария, а штатный ход событий, и «останавливать кампанию» означает «не доставить большую часть сообщений». Пока TTL не измерен ([#21](https://github.com/YanaKris/setka-bot-mass/issues/21)), политику по `401` считать нерешённой.
 
 ## 8. Стек и структура
 
@@ -240,14 +223,18 @@ tests/
 |---|---|
 | `DATABASE_URL` | `postgresql+asyncpg://app:app@postgres:5432/setka` |
 | `RABBITMQ_URL` | `amqp://guest:guest@rabbitmq:5672/` |
-| `SETKA_API_BASE_URL` | `http://setka-mock:8001` (dev) / реальный хост (prod) |
+| `SETKA_API_BASE_URL` | `http://setka-mock:8001` (dev) / `https://api.setka.ru` (prod, см. §7.1) |
 | `UPLOADS_DIR` | `/data/uploads` |
 | `SEND_MAX_RETRIES` | `5` |
+| `SEND_DELAY_SECONDS` | `1` (пауза между отправками, см. §9) |
 
 ## 9. Ограничения и безопасность
 
 - `bearer_token` хранится в БД **в открытом виде**. Для внутреннего инструмента это принятое ограничение; в публичный контур приложение выносить нельзя. Токен никогда не пишется в логи и не возвращается в ответах API (в схемах ответа поле исключено).
-- Rate limits Сетки неизвестны — worker обрабатывает задания последовательно (prefetch=1 на консьюмера); при появлении 429 добавить паузы.
+- Rate limits «Сетки» неизвестны. `prefetch=1` управляет параллелизмом, но не темпом, поэтому между отправками есть пауза `SEND_DELAY_SECONDS` (по умолчанию 1 с). Аккаунт, рассылающий сотни личных сообщений с вложением без пауз, — ровно тот паттерн, за который прилетает блокировка; при появлении 429 паузу увеличить.
+- **Контракт API «Сетки» подтверждён наполовину.** Реверс ([#1](https://github.com/YanaKris/setka-bot-mass/issues/1)) снял поиск и чтение чатов, но **не отправку сообщения** — её контракта нет вообще, добор в [#20](https://github.com/YanaKris/setka-bot-mass/issues/20). Продукт строится на внешнем API, которого у нас нет по контракту: он может измениться без предупреждения. Чем эта цена сбита — в [плане разработки](https://github.com/YanaKris/setka-bot-mass/wiki/Development-plan), §6.
+- **Токен «Сетки», похоже, живёт минуты, а не часы** (§7.1). Если подтвердится ([#21](https://github.com/YanaKris/setka-bot-mass/issues/21)), модель «ввести токен один раз при создании рассылки» не работает: длинная рассылка упадёт с `401` посередине, и пауза `SEND_DELAY_SECONDS` только растянет её под удар.
+- Запущенную рассылку можно остановить (`POST /campaigns/{id}/stop`), но **уже отправленные сообщения необратимы**. Поэтому перед массовым запуском есть предпросмотр получателей и тестовая отправка на одного человека.
 
 ## 10. Стандарты разработки (обязательно к прочтению перед задачами)
 
@@ -265,22 +252,29 @@ tests/
 
 ## 11. Декомпозиция
 
-Задачи с критериями приёмки — в [issues](https://github.com/YanaKris/setka-bot-mass/issues):
+Задачи с критериями приёмки — в [issues](https://github.com/YanaKris/setka-bot-mass/issues). **Порядок работ, режим менторства, сроки и принятые размены — на отдельной странице [«План разработки»](https://github.com/YanaKris/setka-bot-mass/wiki/Development-plan).**
 
-| Issue | Задача | О чём |
-|---|---|---|
-| [#1](https://github.com/YanaKris/setka-bot-mass/issues/1) | Proxy sniffer api | реверс реального API `api-setka.ru` |
-| [#2](https://github.com/YanaKris/setka-bot-mass/issues/2) | Init project | инфраструктура качества: CI, авто-ревью, стандарты |
-| [#3](https://github.com/YanaKris/setka-bot-mass/issues/3) | T1. Project skeleton | каркас проекта: структура пакетов, конфиг, Scalar UI |
-| [#4](https://github.com/YanaKris/setka-bot-mass/issues/4) | T2. Docker Compose | окружение одной командой |
-| [#5](https://github.com/YanaKris/setka-bot-mass/issues/5) | T3. Database models and migrations | модели БД, Alembic, репозитории |
-| [#6](https://github.com/YanaKris/setka-bot-mass/issues/6) | T4. Setka mock server | мок-сервер «Сетки» для dev и e2e |
-| [#7](https://github.com/YanaKris/setka-bot-mass/issues/7) | T5. Setka client: people search | поиск людей с пагинацией |
-| [#8](https://github.com/YanaKris/setka-bot-mass/issues/8) | T6. Setka client: send message with PDF | отправка сообщения с вложением |
-| [#9](https://github.com/YanaKris/setka-bot-mass/issues/9) | T7. Campaign creation endpoint | `POST /campaigns` |
-| [#10](https://github.com/YanaKris/setka-bot-mass/issues/10) | T8. Campaign start: recipient selection | отбор, дедупликация, лимит |
-| [#11](https://github.com/YanaKris/setka-bot-mass/issues/11) | T9. RabbitMQ publishing | публикация заданий в очередь |
-| [#12](https://github.com/YanaKris/setka-bot-mass/issues/12) | T10. Worker consumer | worker: разбор очереди и отправка |
-| [#13](https://github.com/YanaKris/setka-bot-mass/issues/13) | T11. Test send to a single user | `POST /test-send` |
-| [#14](https://github.com/YanaKris/setka-bot-mass/issues/14) | T12. Stats, retries and DLQ | наблюдаемость и устойчивость |
-| [#15](https://github.com/YanaKris/setka-bot-mass/issues/15) | End-to-end acceptance check | сквозная проверка (definition of done) |
+Весь код пишет джун; лид ревьюит и менторит, но не берётся за клавиатуру. Колонка «волна» — ранг задачи в графе зависимостей, а не календарная неделя; внутри волны задачи идут последовательно. ⚠️ — метка [`mentoring`](https://github.com/YanaKris/setka-bot-mass/labels/mentoring): забрать разбор у ментора **до** начала работы.
+
+| Issue | Задача | О чём | Волна |
+|---|---|---|---|
+| [#1](https://github.com/YanaKris/setka-bot-mass/issues/1) | Proxy sniffer api | реверс `api.setka.ru`: поиск снят, отправка — нет | закрыта частично ⚠️ |
+| [#2](https://github.com/YanaKris/setka-bot-mass/issues/2) | Init project | инфраструктура качества: CI, авто-ревью, стандарты | сделано |
+| [#17](https://github.com/YanaKris/setka-bot-mass/issues/17) | T0. Test harness spike | тестовая оснастка, разбор ям async / respx / alembic | 0 ⚠️ |
+| [#6](https://github.com/YanaKris/setka-bot-mass/issues/6) | T4. Setka mock server | мок-сервер «Сетки» для dev и e2e | 0 ⚠️ |
+| [#4](https://github.com/YanaKris/setka-bot-mass/issues/4) | T2. Docker Compose | окружение одной командой | 0 и 4 ⚠️ |
+| [#3](https://github.com/YanaKris/setka-bot-mass/issues/3) | T1. Project skeleton | каркас проекта: структура пакетов, конфиг, Scalar UI | 1 |
+| [#20](https://github.com/YanaKris/setka-bot-mass/issues/20) | Proxy sniffer api II | добор реверса: отправка, чат, тела ответов | до 2 ⚠️ |
+| [#21](https://github.com/YanaKris/setka-bot-mass/issues/21) | Setka token TTL and 401 strategy | TTL токена и политика `401` | до 2 ⚠️ |
+| [#7](https://github.com/YanaKris/setka-bot-mass/issues/7) | T5. Setka client: people search | поиск людей с пагинацией | 2 |
+| [#8](https://github.com/YanaKris/setka-bot-mass/issues/8) | T6. Setka client: send message with PDF | отправка сообщения с вложением | 2 |
+| [#13](https://github.com/YanaKris/setka-bot-mass/issues/13) | T11. Test send to a single user | `POST /test-send` — 🎯 первое демо | 3 |
+| [#5](https://github.com/YanaKris/setka-bot-mass/issues/5) | T3. Database models and migrations | модели БД, Alembic, репозитории | 4 ⚠️ |
+| [#9](https://github.com/YanaKris/setka-bot-mass/issues/9) | T7. Campaign creation endpoint | `POST /campaigns` | 5 |
+| [#18](https://github.com/YanaKris/setka-bot-mass/issues/18) | T11b. record_to_sent_log flag | флаг тестовой отправки, после появления `sent_log` | 5 |
+| [#10](https://github.com/YanaKris/setka-bot-mass/issues/10) | T8. Campaign start: recipient selection | отбор, дедупликация, лимит, предпросмотр | 6 |
+| [#11](https://github.com/YanaKris/setka-bot-mass/issues/11) | T9. RabbitMQ publishing | публикация заданий в очередь | 7 ⚠️ |
+| [#12](https://github.com/YanaKris/setka-bot-mass/issues/12) | T10. Worker consumer | worker: разбор очереди и отправка, троттлинг | 7 ⚠️ |
+| [#19](https://github.com/YanaKris/setka-bot-mass/issues/19) | T13. Stop campaign | `POST /campaigns/{id}/stop` — остановить рассылку | 8 |
+| [#14](https://github.com/YanaKris/setka-bot-mass/issues/14) | T12. Stats, retries and DLQ | наблюдаемость и устойчивость | 8 ⚠️ |
+| [#15](https://github.com/YanaKris/setka-bot-mass/issues/15) | End-to-end acceptance check | сквозная проверка (definition of done) | 9 |

@@ -276,5 +276,6 @@ tests/
 | [#11](https://github.com/YanaKris/setka-bot-mass/issues/11) | T9. RabbitMQ publishing | публикация заданий в очередь | 7 ⚠️ |
 | [#12](https://github.com/YanaKris/setka-bot-mass/issues/12) | T10. Worker consumer | worker: разбор очереди и отправка, троттлинг | 7 ⚠️ |
 | [#19](https://github.com/YanaKris/setka-bot-mass/issues/19) | T13. Stop campaign | `POST /campaigns/{id}/stop` — остановить рассылку | 8 |
+| [#22](https://github.com/YanaKris/setka-bot-mass/issues/22) | T1b. Scalar offline | раздавать ассеты `/docs` локально — в закрытом контуре CDN недоступен | 8 ⚠️ |
 | [#14](https://github.com/YanaKris/setka-bot-mass/issues/14) | T12. Stats, retries and DLQ | наблюдаемость и устойчивость | 8 ⚠️ |
 | [#15](https://github.com/YanaKris/setka-bot-mass/issues/15) | End-to-end acceptance check | сквозная проверка (definition of done) | 9 |
